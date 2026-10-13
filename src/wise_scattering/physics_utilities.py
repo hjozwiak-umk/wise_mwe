@@ -429,3 +429,58 @@ def load_radial_potential(filepath: str, r_grid: np.ndarray, lambda_max: int,
                 break # End of file
                 
     return V_matrix
+
+def subsample_grid(grid, G_diag, R_ratio, u_reg_all, radial_pot, r_switch, step_multiplier):
+    """
+    Subsamples the dense physical arrays to create a non-uniform grid.
+    Uses dense spacing for r <= r_switch, and sparse spacing (every step_multiplier point) for r > r_switch.
+    """
+    N = len(grid)
+    
+    # 1. Create the index mask
+    idx = []
+    current_dense = True
+    last_sparse_i = 0
+    for i in range(N):
+        if grid[i] <= r_switch:
+            idx.append(i)
+        else:
+            if current_dense:
+                idx.append(i)
+                current_dense = False
+                last_sparse_i = i
+            else:
+                if (i - last_sparse_i) == step_multiplier:
+                    idx.append(i)
+                    last_sparse_i = i
+                    
+    idx = np.array(idx)
+    N_red = len(idx)
+    
+    # 2. Extract arrays
+    grid_red = grid[idx]
+    G_diag_red = G_diag[:, idx]
+    u_reg_all_red = u_reg_all[:, idx]
+    radial_pot_red = radial_pot[idx]
+    
+    # 3. Integration weights (trapezoidal rule for non-uniform grid)
+    weights = np.zeros(N_red)
+    weights[0] = (grid_red[1] - grid_red[0]) / 2.0
+    weights[-1] = (grid_red[-1] - grid_red[-2]) / 2.0
+    for k in range(1, N_red - 1):
+        weights[k] = (grid_red[k+1] - grid_red[k-1]) / 2.0
+    sqrt_w_red = np.sqrt(weights)
+    
+    # 4. Multiply R_ratio over the skipped intervals
+    C = R_ratio.shape[0]
+    R_ratio_red = np.ones((C, N_red), dtype=np.complex128)
+    for k in range(1, N_red):
+        start_idx = idx[k-1]
+        end_idx = idx[k]
+        
+        prod = np.ones(C, dtype=np.complex128)
+        for m in range(start_idx + 1, end_idx + 1):
+            prod *= R_ratio[:, m]
+        R_ratio_red[:, k] = prod
+        
+    return grid_red, G_diag_red, R_ratio_red, u_reg_all_red, radial_pot_red, sqrt_w_red, idx

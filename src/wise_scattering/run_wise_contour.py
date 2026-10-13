@@ -11,7 +11,7 @@ from scipy.sparse.linalg import eigs, LinearOperator
 
 from wise_scattering.asymptotics import get_inward_initial_ratio, process_asymptotics_and_greens
 from wise_scattering.physics_utilities import (generate_space_fixed_channels, precompute_potential_sparsity, 
-                           precompute_centrifugal_sparsity, load_radial_potential, init_wigner_symbols, compute_diagonal_potential_jit)
+                           precompute_centrifugal_sparsity, load_radial_potential, init_wigner_symbols, compute_diagonal_potential_jit, subsample_grid)
 from wise_scattering.propagator import renormalized_numerov
 from wise_scattering.wise_core import apply_K_matvec, apply_KH_matvec, compute_U_psi_jit, apply_contour_correction, apply_contour_projector
 
@@ -44,40 +44,54 @@ def main():
     B_ROT = 1.922521 / HARTREE_TO_INVERSE_CM          # cm-1 converted to Hartree          
     PREFACTOR = 2.0 * REDUCED_MASS
 
+    import argparse
+    parser = argparse.ArgumentParser(description="WISE Contour")
+    parser.add_argument("--J_tot", type=int, default=0)
+    parser.add_argument("--j_max", type=int, default=6)
+    parser.add_argument("--r_switch", type=float, default=6.0)
+    parser.add_argument("--step_multiplier", type=int, default=20)
+    parser.add_argument("--R_in", type=float, default=0.95, help="Inner ring radius for Stage 1")
+    parser.add_argument("--N_q_1", type=int, default=50, help="Inner ring quadrature points")
+    parser.add_argument("--N_q_outer", type=int, default=60, help="Outer ring quadrature points")
+    parser.add_argument("--outer_delta", type=float, default=1.0, help="Buffer added to eta_max for R_out")
+    parser.add_argument("--x_c", type=float, default=0.1, help="Stage 2 inner ring center shift")
+    parser.add_argument("--max_iter", type=int, default=1000, help="Max iterations for Born series")
+    parser.add_argument("--conv_threshold", type=float, default=1e-6, help="Convergence threshold for u_R")
+    args = parser.parse_args()
+
     # Target collision & algorithm setup
     E_col_cm1 = 8.84506
     E_total = E_col_cm1 / HARTREE_TO_INVERSE_CM
-    J_tot = 0
-    parity = 1
-    j_max = 6
-    lambda_max = 20
-
+    J_tot = args.J_tot
     # Target incoming channel
     incoming_j = 0
-    incoming_l = 0
+    incoming_l = J_tot
+    parity = int((-1)**(incoming_j + incoming_l))
+    j_max = args.j_max
+    lambda_max = 20
 
-    max_iter = 1000
-    conv_threshold = 1e-6 # Convergence threshold for the regularized wavefunction u_R
+    max_iter = args.max_iter
+    conv_threshold = args.conv_threshold # Convergence threshold for the regularized wavefunction u_R
     solver_tol = 1e-5     # Tolerance for BiCGSTAB linear solves at each quadrature point
-    outer_delta = 0.2     # Safety buffer added to |eta_max| to strictly enclose all eigenvalues
+    outer_delta = args.outer_delta # Safety buffer added to |eta_max| to strictly enclose all eigenvalues
+    
+    # Sparse Grid parameters
+    r_switch = args.r_switch
+    step_multiplier = args.step_multiplier
     
     # --- CONTOUR GEOMETRY SETTINGS ---
     # Common Outer Ring: Encloses the entire divergent spectrum.
-    N_q_outer = 30 # the outer ring can be treated with a limited number of points
+    N_q_outer = args.N_q_outer
     
     # Stage 1 (Born Series):
-    # Extracts the regularized source term. The inner ring is centered at the 
-    # origin (z=0) with R < 1 to cleanly enclose the divergent eigenvalues.
-    N_q_1 = 50
-    R_in_1 = 0.95
+    N_q_1 = args.N_q_1
+    R_in_1 = args.R_in
     
     # Stage 2 (Divergent Correction):
-    # Evaluates the z/(1-z) weighted integral. To avoid the severe singularity 
-    # exactly at z=1, the center of the inner ring can be optionally shifted 
-    # along the positive real axis (x_c_2)
-    N_q_2 = 50  
-    R_in_2 = 1.0
-    x_c_2 = 0.1
+    # Enclose z=1 while matching the negative real axis boundary of Stage 1
+    N_q_2 = args.N_q_1  
+    x_c_2 = args.x_c
+    R_in_2 = R_in_1 + x_c_2
     # ----------------------------------
 
     # Grid setup
@@ -139,6 +153,13 @@ def main():
         delta, u_reg_all[c, :], G_diag[c, :] = process_asymptotics_and_greens(k_sq, channel_l[c], grid, Q_out, Q_in)
         phase_shifts[c] = delta
         R_ratio[c, :] = Q_out + 0.0j
+
+    print(f"Subsampling grid (r > {r_switch} a0, keep every {step_multiplier}th point)...")
+    grid, G_diag, R_ratio, u_reg_all, radial_pot, sqrt_w, _ = subsample_grid(
+        grid, G_diag, R_ratio, u_reg_all, radial_pot, r_switch, step_multiplier
+    )
+    n_points = len(grid)
+    print(f"Operator size reduced to {n_points} points per channel.")
 
     # Precompute forward_ratios for optimized sweeps
     forward_ratios = np.zeros((n_channels, n_points), dtype=np.complex128)
@@ -205,6 +226,13 @@ def main():
             converged = True
             print(f"Born Series converged in {it + 1} iterations.")
             break
+
+        if np.isnan(delta_u) or delta_u > 1e2:
+            print(f"\n[ERROR] Regularized Born series diverged (Delta u_R = {delta_u:.2e})! Stopping early.")
+            break
+
+    if not converged:
+        raise RuntimeError(f"Contour Born series FAILED to converge within {it + 1} iterations (last Delta u_R = {delta_u:.2e}).")
 
     print("\n--- Stage 2: Contour Wavefunction Correction ---")
     t_corr_start = time.perf_counter()

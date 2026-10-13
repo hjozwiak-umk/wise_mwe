@@ -12,7 +12,7 @@ from scipy.sparse.linalg import eigs, LinearOperator
 # Imports from our standalone MWE modules
 from wise_scattering.asymptotics import get_inward_initial_ratio, process_asymptotics_and_greens
 from wise_scattering.physics_utilities import (generate_space_fixed_channels, precompute_potential_sparsity, 
-                           precompute_centrifugal_sparsity, load_radial_potential, init_wigner_symbols, compute_diagonal_potential_jit)
+                           precompute_centrifugal_sparsity, load_radial_potential, init_wigner_symbols, compute_diagonal_potential_jit, subsample_grid)
 from wise_scattering.propagator import renormalized_numerov
 from wise_scattering.wise_core import apply_K_matvec, apply_KH_matvec, apply_K_P
 
@@ -46,23 +46,34 @@ def main():
     B_ROT = 1.922521 / HARTREE_TO_INVERSE_CM          # cm-1 converted to Hartree
     PREFACTOR = 2.0 * REDUCED_MASS
 
+    import argparse
+    parser = argparse.ArgumentParser(description="WISE Arnoldi")
+    parser.add_argument("--J_tot", type=int, default=0)
+    parser.add_argument("--j_max", type=int, default=6)
+    parser.add_argument("--r_switch", type=float, default=6.0)
+    parser.add_argument("--step_multiplier", type=int, default=20)
+    parser.add_argument("--n_eigs", type=int, default=None, help="Number of eigenvalues (default: adaptive)")
+    args = parser.parse_args()
+
     # Target collision & algorithm setup
     E_col_cm1 = 8.84506
     E_total = E_col_cm1 / HARTREE_TO_INVERSE_CM
-    J_tot = 0
-    parity = 1
-    j_max = 6
-    lambda_max = 20
-
+    J_tot = args.J_tot
     # Target incoming channel
     incoming_j = 0
-    incoming_l = 0
+    incoming_l = J_tot
+    parity = int((-1)**(incoming_j + incoming_l))
+    j_max = args.j_max
+    lambda_max = 20
 
     # Solver parameters
-    n_eigs = 20
     conv_radius = 0.95
     max_iter = 1000
     conv_threshold = 1e-6
+    
+    # Sparse Grid parameters
+    r_switch = args.r_switch
+    step_multiplier = args.step_multiplier
 
     # Grid setup
     r_min, r_max, step = 3.0, 20.0, 0.01
@@ -124,6 +135,13 @@ def main():
         phase_shifts[c] = delta
         R_ratio[c, :] = Q_out + 0.0j
 
+    print(f"Subsampling grid (r > {r_switch} a0, keep every {step_multiplier}th point)...")
+    grid, G_diag, R_ratio, u_reg_all, radial_pot, sqrt_w, _ = subsample_grid(
+        grid, G_diag, R_ratio, u_reg_all, radial_pot, r_switch, step_multiplier
+    )
+    n_points = len(grid)
+    print(f"Operator size reduced to {n_points} points per channel.")
+
     forward_ratios = np.zeros((n_channels, n_points), dtype=np.complex128)
     forward_ratios[:, 1:] = (G_diag[:, 1:] / G_diag[:, :-1]) * R_ratio[:, 1:]
 
@@ -145,14 +163,24 @@ def main():
 
     K_op = LinearOperator((size, size), matvec=matvec, rmatvec=rmatvec, dtype=np.complex128)
 
-    # Arnoldi Eigensolver
-    print(f"Searching for {n_eigs} largest eigenvalues using ARPACK...")
+    # Arnoldi Eigensolver: adaptively find all eigenvalues with |eta| >= conv_radius
+    current_k = args.n_eigs if args.n_eigs is not None else max(20, min(size - 2, int(n_channels * 1.5)))
+    while True:
+        current_k = min(current_k, size - 2)
+        print(f"Searching for {current_k} largest eigenvalues using ARPACK...")
+        t0 = time.perf_counter()
+        eigvals, right_vecs = eigs(K_op, k=current_k, which='LM')
+        left_eigvals_conj, left_vecs_conj = eigs(K_op.H, k=current_k, which='LM')
+        t1 = time.perf_counter()
+        print(f"Eigenspace computed in {t1 - t0:.2f} seconds.")
 
-    t0 = time.perf_counter()
-    eigvals, right_vecs = eigs(K_op, k=n_eigs, which='LM')
-    left_eigvals_conj, left_vecs_conj = eigs(K_op.H, k=n_eigs, which='LM')
-    t1 = time.perf_counter()
-    print(f"Eigenspace computed in {t1 - t0:.2f} seconds.")
+        # Check if the smallest found eigenvalue is still divergent
+        min_abs = np.min(np.abs(eigvals))
+        if args.n_eigs is None and min_abs >= conv_radius and current_k < (size - 2):
+            print(f"  -> Smallest |eta| = {min_abs:.4f} is >= {conv_radius}. Expanding search space ({current_k} -> {current_k + 20})...")
+            current_k += 20
+        else:
+            break
 
     for idx, val in enumerate(eigvals):
         print(f"  Eigenvalue {idx}: |eta| = {np.abs(val):.6f}, eta = {val:.6e}")

@@ -1,172 +1,157 @@
 """
 WISE Contour Integration Minimal Working Example (MWE)
--------------------------------------------------------------------
-This script is the entry point for demonstrating the matrix-free 
-Weinberg-regularized Iterative Series Expansion (WISE) framework via 
-complex contour integration for the Atom-Diatom scattering (CO+He) system.
+------------------------------------------------------
+Entry point for the matrix-free Weinberg-regularized Iterative Series Expansion
+(WISE) framework via complex contour integration.
+
+Supports both Atom-Diatom (``--system co-he``) and Diatom-Diatom
+(``--system co-n2``) collision systems via ``wise_scattering.systems``.
 """
-import numpy as np
+import argparse
 import time
+import numpy as np
 from scipy.sparse.linalg import eigs, LinearOperator
 
-from wise_scattering.asymptotics import get_inward_initial_ratio, process_asymptotics_and_greens
-from wise_scattering.physics_utilities import (generate_space_fixed_channels, precompute_potential_sparsity, 
-                           precompute_centrifugal_sparsity, load_radial_potential, init_wigner_symbols, compute_diagonal_potential_jit)
-from wise_scattering.propagator import renormalized_numerov
-from wise_scattering.wise_core import apply_K_matvec, apply_KH_matvec, compute_U_psi_jit, apply_contour_correction, apply_contour_projector
+from wise_scattering.physics_utilities import init_wigner_symbols
+from wise_scattering.systems import add_system_arguments, build_scattering_problem
+from wise_scattering.wise_core import (
+    apply_K_matvec,
+    apply_KH_matvec,
+    apply_contour_correction,
+    apply_contour_projector,
+    compute_U_psi_jit,
+)
+
+# NumPy 2.x removed np.trapz in favor of np.trapezoid; support both 1.x and 2.x
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 
 def main():
     """
     Executes the full contour-projection WISE pipeline.
     
     Steps:
-    1. System and Grid Initialization.
-    2. Basis Set Generation & Matrix-Free Operator Construction.
+    1. Parse CLI arguments and route to the requested collision system.
+    2. Build basis, sparse couplings, and reference Green's functions (via systems.py).
     3. Stage 0: Evaluate the outer contour boundary (largest Weinberg eigenvalue).
     4. Stage 1: Born Series using an origin-centered inner contour.
     5. Stage 2: Divergent Wavefunction Correction (optionally: using a shifted inner contour 
        to safely bypass the singularity at z=1).
-    6. Stage 3: S-Matrix column evaluation and flux normalization.
+    6. Stage 3: S-Matrix column evaluation and unitarity check.
     """
-    print("Starting WISE Contour MWE...")
-    
-    # Initialize Wigner symbols
-    init_wigner_symbols()
+    parser = argparse.ArgumentParser(
+        description="WISE Complex Contour Integration Solver (CO+He and CO+N2)."
+    )
+    add_system_arguments(parser)
+    parser.add_argument(
+        "--R_in",
+        type=float,
+        default=0.95,
+        help="Inner ring radius for Stage 1 (default: 0.95).",
+    )
+    parser.add_argument(
+        "--N_q_1",
+        type=int,
+        default=50,
+        help="Inner ring quadrature points (default: 50).",
+    )
+    parser.add_argument(
+        "--N_q_outer",
+        type=int,
+        default=60,
+        help="Outer ring quadrature points (default: 60).",
+    )
+    parser.add_argument(
+        "--outer_delta",
+        type=float,
+        default=1.0,
+        help="Safety buffer added to |eta_max| for R_out (default: 1.0).",
+    )
+    parser.add_argument(
+        "--x_c",
+        type=float,
+        default=0.1,
+        help="Stage 2 inner ring center shift (default: 0.1).",
+    )
+    parser.add_argument(
+        "--solver_tol",
+        type=float,
+        default=1e-5,
+        help="Tolerance for BiCGSTAB linear solves at quadrature points (default: 1e-5).",
+    )
+    parser.add_argument(
+        "--max_iter",
+        type=int,
+        default=1000,
+        help="Maximum iterations for Stage 1 Born series (default: 1000).",
+    )
+    parser.add_argument(
+        "--conv_threshold",
+        type=float,
+        default=1e-6,
+        help="Convergence threshold for the regularized wavefunction u_R (default: 1e-6).",
+    )
+    args = parser.parse_args()
 
-    # Mathematical and physical constants
-    ATOMIC_MASS_UNIT_TO_ELECTRON_MASS = 1822.8884862
-    HARTREE_TO_INVERSE_CM = 2.1947463136314e5 # NIST: https://physics.nist.gov/cgi-bin/cuu/Value?hrminv|search_for=hartree 
+    t_wall_start = time.perf_counter()
+    print(f"Starting WISE Contour MWE for system '{args.system}'...")
 
-    # CO+He physical parameters
-    MASS_CO = 28.0101 * ATOMIC_MASS_UNIT_TO_ELECTRON_MASS # a.m.u. converted to a.u. of mass (electron masses) 
-    MASS_HE = 4.002602 * ATOMIC_MASS_UNIT_TO_ELECTRON_MASS  # a.m.u. converted to a.u. of mass (electron masses)
-    REDUCED_MASS = (MASS_CO * MASS_HE) / (MASS_CO + MASS_HE)
-    B_ROT = 1.922521 / HARTREE_TO_INVERSE_CM          # cm-1 converted to Hartree          
-    PREFACTOR = 2.0 * REDUCED_MASS
+    # Initialize pywigxjpf tables for 3j, 6j, and 9j symbols
+    init_wigner_symbols(max_two_j=1000, wigner_type=9)
 
-    # Target collision & algorithm setup
-    E_col_cm1 = 8.84506
-    E_total = E_col_cm1 / HARTREE_TO_INVERSE_CM
-    J_tot = 0
-    parity = 1
-    j_max = 6
-    lambda_max = 20
+    # 1-2. Build the system-specific scattering problem
+    problem = build_scattering_problem(args)
 
-    # Target incoming channel
-    incoming_j = 0
-    incoming_l = 0
-
-    max_iter = 1000
-    conv_threshold = 1e-6 # Convergence threshold for the regularized wavefunction u_R
-    solver_tol = 1e-5     # Tolerance for BiCGSTAB linear solves at each quadrature point
-    outer_delta = 0.2     # Safety buffer added to |eta_max| to strictly enclose all eigenvalues
-    
-    # --- CONTOUR GEOMETRY SETTINGS ---
-    # Common Outer Ring: Encloses the entire divergent spectrum.
-    N_q_outer = 30 # the outer ring can be treated with a limited number of points
-    
-    # Stage 1 (Born Series):
-    # Extracts the regularized source term. The inner ring is centered at the 
-    # origin (z=0) with R < 1 to cleanly enclose the divergent eigenvalues.
-    N_q_1 = 50
-    R_in_1 = 0.95
-    
-    # Stage 2 (Divergent Correction):
-    # Evaluates the z/(1-z) weighted integral. To avoid the severe singularity 
-    # exactly at z=1, the center of the inner ring can be optionally shifted 
-    # along the positive real axis (x_c_2)
-    N_q_2 = 50  
-    R_in_2 = 1.0
-    x_c_2 = 0.1
-    # ----------------------------------
-
-    # Grid setup
-    r_min, r_max, step = 3.0, 20.0, 0.01
-    grid = np.arange(r_min, r_max + step, step)
+    n_channels = problem.n_channels
+    grid = problem.grid
     n_points = len(grid)
+    sqrt_w = problem.sqrt_w
+    prefactor = problem.prefactor
+    G_diag = problem.G_diag
+    R_ratio = problem.R_ratio
+    forward_ratios = problem.forward_ratios
+    u_reg_all = problem.u_reg_all
+    u_source_symm = problem.u_source_symm
+    phase_shifts = problem.phase_shifts
+    k_sq_all = problem.k_sq_all
+    pot_data = problem.pot_data
+    radial_pot = problem.radial_pot
+    cent_data = problem.cent_data
+    incoming_idx = problem.incoming_idx
 
-    # Integration weights (Trapezoidal)
-    weights = np.ones_like(grid) * step
-    weights[0] = weights[-1] = 0.5 * step
-    sqrt_w = np.sqrt(weights)
+    # Contour geometry & solver settings
+    max_iter = args.max_iter
+    conv_threshold = args.conv_threshold
+    solver_tol = args.solver_tol
+    outer_delta = args.outer_delta
 
-    # Basis Set & Potential Precomputation
-    print(f"Setting up CO+He scattering (E={E_col_cm1} cm-1, J={J_tot}, j_max={j_max})...")
-    channel_j, channel_l, channel_E = generate_space_fixed_channels(J_tot, parity, j_max, B_ROT)
-    n_channels = len(channel_j)
-    print(f"Total channels (open + closed): {n_channels}")
+    N_q_outer = args.N_q_outer
+    N_q_1 = args.N_q_1
+    R_in_1 = args.R_in
 
-    # Dynamically find the incoming channel index
-    try:
-        incoming_idx = next(i for i, (j, l) in enumerate(zip(channel_j, channel_l)) if j == incoming_j and l == incoming_l)
-        print(f"Target incoming channel (j={incoming_j}, l={incoming_l}) mapped to index: {incoming_idx}")
-    except StopIteration:
-        raise ValueError(f"Incoming channel (j={incoming_j}, l={incoming_l}) not found in the generated basis set.")
-
-    # Load raw potential and compress into sparse coupling data    
-    radial_pot = load_radial_potential('CO-He-coupling-terms.dat', grid, lambda_max)    
-    pot_data = precompute_potential_sparsity(channel_j, channel_l, J_tot, lambda_max, offdiag_only=True)
-    cent_data = precompute_centrifugal_sparsity(channel_j, channel_l, offdiag_only=True)
-    
-    print("Computing reference Green's functions...")
-    G_diag = np.zeros((n_channels, n_points), dtype=np.complex128)
-    R_ratio = np.zeros((n_channels, n_points), dtype=np.complex128)
-    u_reg_all = np.zeros((n_channels, n_points), dtype=np.complex128)
-    phase_shifts = np.zeros(n_channels)
-    k_sq_all = np.zeros(n_channels)
-
-    for c in range(n_channels):
-        j_c = channel_j[c]
-        l_c = channel_l[c]
-        E_asymp = channel_E[c]
-        k_sq = PREFACTOR * (E_total - E_asymp)
-        k_sq_all[c] = k_sq
-        
-        # Compute effective potential for the renormalized Numerov propagator
-        V_ii = compute_diagonal_potential_jit(J_tot, j_c, l_c, lambda_max, radial_pot)
-        W_r = PREFACTOR * V_ii - k_sq + (l_c * (l_c + 1)) / (grid**2)
-        
-        # Outward Propagation (Regular ratio)
-        Q_out = renormalized_numerov(W_r, 0.01, direction=1, initial_ratio=0)
-
-        # Calculate Inward Initial Condition (y_N / y_N-1)
-        ratio_inward_start = get_inward_initial_ratio(k_sq, channel_l[c], grid[-1], 0.01)
-        
-        # Inward Propagation (Irregular ratio)
-        Q_in = renormalized_numerov(W_r, 0.01, direction=-1, initial_ratio=ratio_inward_start)
-        
-        # Extract phase shift, wavefunction, and the diagonal Green's function
-        delta, u_reg_all[c, :], G_diag[c, :] = process_asymptotics_and_greens(k_sq, channel_l[c], grid, Q_out, Q_in)
-        phase_shifts[c] = delta
-        R_ratio[c, :] = Q_out + 0.0j
-
-    # Precompute forward_ratios for optimized sweeps
-    forward_ratios = np.zeros((n_channels, n_points), dtype=np.complex128)
-    forward_ratios[:, 1:] = (G_diag[:, 1:] / G_diag[:, :-1]) * R_ratio[:, 1:]
-
-    # Define the source term (initial guess): pure incoming wave in the chosen channel
-    u_0 = np.zeros((n_channels, n_points), dtype=np.complex128)
-    u_0[incoming_idx, :] = u_reg_all[incoming_idx, :]
-
-    # Symmetrize source term for the iterative loop
-    u_source_symm = (u_0.T.flatten() * np.repeat(sqrt_w, n_channels))
+    N_q_2 = args.N_q_1
+    x_c_2 = args.x_c
+    R_in_2 = R_in_1 + x_c_2
 
     # Matrix-Free Operator Setup
     size = n_channels * n_points
 
-    def matvec(v): 
-        return apply_K_matvec(v, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
-    
+    def matvec(v):
+        return apply_K_matvec(
+            v, grid, sqrt_w, prefactor, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data
+        )
+
     def rmatvec(v):
-        return apply_KH_matvec(v, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
-    
+        return apply_KH_matvec(
+            v, grid, sqrt_w, prefactor, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data
+        )
+
     K_op_shape = (size, size)
-    K_op = LinearOperator((size, size), matvec=matvec, rmatvec=rmatvec, dtype=np.complex128)
+    K_op = LinearOperator(K_op_shape, matvec=matvec, rmatvec=rmatvec, dtype=np.complex128)
 
     print("\n--- Stage 0: Contour Geometry ---")
-    # Dynamically determine the outer boundary by finding the largest Weinberg eigenvalue.
     t_eig_start = time.perf_counter()
-    val_max, _ = eigs(K_op, k=1, which='LM')
+    val_max, _ = eigs(K_op, k=1, which="LM")
     eta_max = np.abs(val_max[0])
     R_out = eta_max + outer_delta
 
@@ -179,15 +164,14 @@ def main():
     converged = False
     total_inner_iters = 0
     
-    t_born_start = time.perf_counter()
     for it in range(max_iter):
         u_R_old = u_R.copy()
-        
-        # 1. Evaluate the contour integral for the projector P_D acting on u_R_old
+
+        # 1. Evaluate contour integral for projector P_D acting on u_R_old
         P_D_y, inner_iters = apply_contour_projector(
-            u_R_old, K_op_shape, R_out, R_in_1, N_q_outer, N_q_1, 
-            grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data, 
-            tol=solver_tol
+            u_R_old, K_op_shape, R_out, R_in_1, N_q_outer, N_q_1,
+            grid, sqrt_w, prefactor, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data,
+            tol=solver_tol,
         )
         total_inner_iters += inner_iters
 
@@ -195,55 +179,74 @@ def main():
         u_diff = u_R_old - P_D_y
         K_R_y = matvec(u_diff)
 
-        # 3. Update the regularized wavefunction
+        # 3. Update regularized wavefunction
         u_R = u_source_symm + K_R_y
-            
+
         delta_u = np.max(np.abs(u_R - u_R_old))
-        print(f"Iter {it+1:3d} | Delta u_R = {delta_u:.2e} | BiCGSTAB iters this step: {inner_iters}")
+        print(f"Iter {it + 1:3d} | Delta u_R = {delta_u:.2e} | BiCGSTAB iters this step: {inner_iters}")
 
         if delta_u < conv_threshold:
             converged = True
             print(f"Born Series converged in {it + 1} iterations.")
             break
 
+        if np.isnan(delta_u) or delta_u > 1e2:
+            print(f"\n[ERROR] Regularized Born series diverged (Delta u_R = {delta_u:.2e})! Stopping early.")
+            break
+
+    if not converged:
+        raise RuntimeError(
+            f"Contour Born series FAILED to converge within {it + 1} iterations (last Delta u_R = {delta_u:.2e})."
+        )
+
     print("\n--- Stage 2: Contour Wavefunction Correction ---")
     t_corr_start = time.perf_counter()
-    
+
     full_correction, stage2_iters = apply_contour_correction(
-        u_R, K_op_shape, R_out, R_in_2, N_q_outer, N_q_2, 
-        grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data, 
-        tol=solver_tol, x_c_in=x_c_2
+        u_R, K_op_shape, R_out, R_in_2, N_q_outer, N_q_2,
+        grid, sqrt_w, prefactor, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data,
+        tol=solver_tol, x_c_in=x_c_2,
     )
 
-    # Construct the final wavefunction
     psi_final_symm = u_R + full_correction
     print(f"Correction computed in {time.perf_counter() - t_corr_start:.2f} s | BiCGSTAB iters: {stage2_iters}")
 
     psi_phys_flat = psi_final_symm / np.repeat(sqrt_w, n_channels)
     psi_phys = psi_phys_flat.reshape((n_points, n_channels)).T
-    
+
     print("\n--- Stage 3: S-Matrix Extraction ---")
-    U_psi = compute_U_psi_jit(psi_phys, grid, PREFACTOR, pot_data, radial_pot, cent_data)
+    U_psi = compute_U_psi_jit(psi_phys, grid, prefactor, pot_data, radial_pot, cent_data)
     S_final = np.zeros(n_channels, dtype=np.complex128)
-    
+
     for j in range(n_channels):
-        if k_sq_all[j] <= 0: continue
+        if k_sq_all[j] <= 0:
+            continue
         integrand = u_reg_all[j, :] * U_psi[j, :]
-        integral = np.trapz(integrand, grid)
+        integral = _trapezoid(integrand, grid)
         delta_ij = 1.0 if j == incoming_idx else 0.0
-        norm = (np.sqrt(k_sq_all[incoming_idx]) * np.sqrt(k_sq_all[j]))**(-0.5)
+        norm = (np.sqrt(k_sq_all[incoming_idx]) * np.sqrt(k_sq_all[j])) ** (-0.5)
         phase_factor = np.exp(1j * (phase_shifts[incoming_idx] + phase_shifts[j]))
         S_final[j] = phase_factor * (delta_ij - 2j * norm * integral)
 
     t_total_end = time.perf_counter()
     print("\n--- Process Completed ---")
-    print(f"Total solver time: {t_total_end - t_eig_start:.2f} s")
+    print(f"System: {problem.system_label}")
+    print(f"Total solver time:      {t_total_end - t_eig_start:.2f} s")
+    print(f"Total wall time:        {t_total_end - t_wall_start:.2f} s")
     print(f"Total BiCGSTAB linear solver iterations: {total_inner_iters}")
     print("\nFinal S-matrix probabilities (S_ij):")
+    total_prob = 0.0
     for j in range(n_channels):
         if k_sq_all[j] > 0:
             val = S_final[j]
-            print(f"  S({incoming_idx},{j}) = {val.real: .6f} + i{val.imag: .6f}  |  P = {np.abs(val)**2:.6f}")
+            prob = np.abs(val) ** 2
+            total_prob += prob
+            print(
+                f"  S({incoming_idx},{j}) {problem.channel_labels[j]:<28s} = "
+                f"{val.real: .6f} + i{val.imag: .6f}  |  P = {prob:.6f}"
+            )
+    print(f"\nTotal open-channel probability: {total_prob:.6f} (|sum(P) - 1| = {abs(total_prob - 1.0):.2e})")
+
 
 if __name__ == "__main__":
     main()

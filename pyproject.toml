@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wise_scattering"
 version = "1.0.0"
-description = "Minimal Working Example of the WISE algorithm for CO+He quantum scattering."
+description = "Minimal Working Example of the WISE algorithm for CO+He (atom-diatom) and CO+N2 (diatom-diatom) quantum scattering."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "Hubert Jozwiak", email = "hubert.jozwiak@umk.pl"}]

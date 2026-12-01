@@ -1,7 +1,11 @@
+import inspect
 from numba import njit, prange
 import numpy as np
 from wise_scattering.physics_utilities import flat_to_matrix_coords
 from scipy.sparse.linalg import bicgstab, LinearOperator, gmres
+
+# SciPy 1.14+ replaced bicgstab's `tol` parameter with `rtol`
+_BICGSTAB_TOL_KW = "rtol" if "rtol" in inspect.signature(bicgstab).parameters else "tol"
 
 @njit(cache=True)
 def apply_V_action_jit(r_val, prefactor, n_channels,
@@ -343,7 +347,7 @@ def apply_contour_projector(v, K_op_shape, R_out, R_in, N_q_out, N_q_in, grid, s
         def matvec_wrapper(x, z=z_curr):
             return apply_shifted_K_matvec(x, z, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
         A = LinearOperator(K_op_shape, matvec=matvec_wrapper, dtype=np.complex128)
-        y, _ = bicgstab(A, v, tol=tol, callback=counter)
+        y, _ = bicgstab(A, v, callback=counter, **{_BICGSTAB_TOL_KW: tol})
         P_v += (z_curr / N_q_out) * y
 
     for k in range(N_q_in):
@@ -351,7 +355,7 @@ def apply_contour_projector(v, K_op_shape, R_out, R_in, N_q_out, N_q_in, grid, s
         def matvec_wrapper(x, z=z_curr):
             return apply_shifted_K_matvec(x, z, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
         A = LinearOperator(K_op_shape, matvec=matvec_wrapper, dtype=np.complex128)
-        y, _ = bicgstab(A, v, tol=tol, callback=counter)
+        y, _ = bicgstab(A, v, callback=counter, **{_BICGSTAB_TOL_KW: tol})
         P_v -= ((z_curr - x_c_in) / N_q_in) * y
         
     return P_v, counter.n_iters
@@ -402,7 +406,7 @@ def apply_contour_correction(v, K_op_shape, R_out, R_in, N_q_out, N_q_in, grid, 
         def matvec_wrapper(x, z=z_curr):
             return apply_shifted_K_matvec(x, z, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
         A = LinearOperator(K_op_shape, matvec=matvec_wrapper, dtype=np.complex128)
-        y, _ = bicgstab(A, v, tol=tol, callback=counter)
+        y, _ = bicgstab(A, v, callback=counter, **{_BICGSTAB_TOL_KW: tol})
         weight = (z_curr / N_q_out) * (z_curr / (1.0 - z_curr))
         correction += weight * y
 
@@ -411,7 +415,7 @@ def apply_contour_correction(v, K_op_shape, R_out, R_in, N_q_out, N_q_in, grid, 
         def matvec_wrapper(x, z=z_curr):
             return apply_shifted_K_matvec(x, z, grid, sqrt_w, PREFACTOR, G_diag, R_ratio, forward_ratios, pot_data, radial_pot, cent_data)
         A = LinearOperator(K_op_shape, matvec=matvec_wrapper, dtype=np.complex128)
-        y, _ = bicgstab(A, v, tol=tol, callback=counter)
+        y, _ = bicgstab(A, v, callback=counter, **{_BICGSTAB_TOL_KW: tol})
         
         weight = ((z_curr - x_c_in) / N_q_in) * (z_curr / (1.0 - z_curr))
         correction -= weight * y

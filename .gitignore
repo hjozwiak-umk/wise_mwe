@@ -1,4 +1,6 @@
 .venv/
+venv/
+*.nosync/
 */__pycache__/
 *.py[cod]
 *.nbc
